@@ -16,7 +16,7 @@ Agent 自動在遊戲裡預告、開賽、結算、發獎，並**讀回驗證**�
 
 Agent 要做的判斷（辦哪種比賽、選哪條魚、誰的成績異常）都跟遊戲規則有關。
 沒玩過這個伺服器也能看懂後面的設計，下面先說明遊戲本身。
-釣魚玩法來自自製插件 **UltimateFishing**（[原始碼](https://github.com/qawszx992016910/UltimateFIsing.plugin)），這個專案**不修改它**，只透過橋接插件讀取資料與呼叫功能。
+釣魚玩法來自自製插件 **UltimateFishing**（[原始碼](https://github.com/qawszx992016910/UltimateFIsing.plugin)）(原始碼為私人所有有需要請聯絡)，這個專案**不修改它**，只透過橋接插件讀取資料與呼叫功能。
 
 ### 1. 釣一條魚的過程
 
