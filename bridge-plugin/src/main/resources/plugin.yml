@@ -1,0 +1,17 @@
+name: UFAgentBridge
+version: 0.1.0
+main: com.mcagent.ufabridge.UFAgentBridge
+api-version: '1.21'
+depend:
+  - UltimateFishing
+softdepend:
+  - ForgePlugin
+  - UniversalTitles
+  - Vault
+description: Console-only JSON bridge between UltimateFishing and the MC Fishing Agent.
+
+commands:
+  ufa:
+    description: Agent bridge (console / RCON only)
+    usage: /ufa <ping|online|stats|catches|top|fishlist|fishsummary|events|contest|inv|rewards|boost|give|title|hastitle|money|balance|say>
+

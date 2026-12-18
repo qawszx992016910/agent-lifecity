@@ -1,0 +1,18 @@
+# secrets
+.env
+# runtime data (SQLite DB, Gemini quota file)
+data/
+# local test server (copy of the real server, includes world + other plugins)
+demo-server/
+demo-server-console.log
+# logs
+logs/
+logs_*.txt
+# python
+__pycache__/
+*.pyc
+.venv/
+# java build output
+bridge-plugin/target/
+# third-party / private plugin jars used only for compiling the bridge (see README)
+bridge-plugin/libs/*.jar

@@ -1,0 +1,21 @@
+# UFAgentBridge settings
+
+# Prefix for /ufa say broadcasts
+broadcast-prefix: "&b[釣魚營運] &f"
+
+# Max catches kept in memory / returned
+catch-log-size: 5000
+
+# Hard safety limits (the Python agent has its own policy too; these are the last line of defence)
+limits:
+  max-give-amount: 64
+  # Money: the amount is decided by the admin per task; this is only a typo guard (e.g. an extra 0).
+  max-money-per-give: 100000
+  max-boost-multiplier: 2.0
+  max-boost-minutes: 60
+  max-contest-minutes: 60
+  max-say-length: 120
+
+# Test-only command `/ufa debug inject` (fake catches for anomaly tests). Never expose to the agent.
+# Off by default; enable only in the demo/test server's own config.yml.
+allow-debug: false
