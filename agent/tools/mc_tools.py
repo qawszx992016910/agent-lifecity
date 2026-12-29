@@ -132,6 +132,11 @@ class McTools:
         name = name or value
         return name if amount <= 1 else f"{name} ×{amount}"
 
+    def fish_name(self, fish_id: str) -> str:
+        """Chinese fish name for players/admins; falls back to the id when the server cannot be read."""
+        res = self._call("fishlist", cache_s=300)
+        return next((f["name"] for f in res.get("data") or [] if f.get("id") == fish_id), fish_id)
+
     def get_reward_catalog(self, kind: str = "summary", query: str | None = None) -> dict:
         res = self._call("rewards", cache_s=60)
         if not res.get("ok"):

@@ -42,7 +42,8 @@ def redeliver_pass(store, operator: Operator, auditor: Auditor, tell, on_event) 
             if v["passed"]:
                 tell(player, f"已補發你的第 {entry['rank']} 名比賽獎勵：{label}")
             done.append({**entry, "status": status})
-            on_event("note", {"text": f"補發 {player} {entry['kind']} {entry['value']} → {status}"})
+            on_event("note", {"text": f"補發給 {player}：{label}，" + {
+                "given": "已送達並確認", "unverified": "已送出，但無法確認"}.get(status, "檢查後發現不符，請人工確認")})
         elif out.get("error") == "inventory_full":
             if entry["id"] not in _reminded:
                 r = tell(player, f"你有第 {entry['rank']} 名比賽獎勵（{label}）待領，但背包已滿。"

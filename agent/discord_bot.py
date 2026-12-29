@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures as cf
-import json
 import logging
 import threading
+import time
 
 import discord
 from discord import app_commands
 
+from . import views
 from .app import build_app
 from .config import SETTINGS
 from .models import Plan
@@ -40,11 +41,6 @@ _task_lock = threading.Lock()  # one task at a time (shared tool state)
 def _is_admin(member) -> bool:
     role_id = int(SETTINGS.discord_admin_role_id or 0)
     return bool(role_id) and any(r.id == role_id for r in getattr(member, "roles", []))
-
-
-def _short(obj, n=180) -> str:
-    s = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
-    return s if len(s) <= n else s[: n - 1] + "…"
 
 
 # ───────────────────────── buttons ─────────────────────────
@@ -69,7 +65,7 @@ class ChoiceView(discord.ui.View):
                 self.fut.set_result(opt)
             for item in self.children:
                 item.disabled = True
-            await inter.response.edit_message(content=inter.message.content + f"\n➡ **{inter.user.display_name}：{opt}**",
+            await inter.response.edit_message(content=inter.message.content + f"\n➡️ {inter.user.display_name} 選擇了 **{opt}**",
                                               view=self)
             self.stop()
         return cb
@@ -81,11 +77,78 @@ class ChoiceView(discord.ui.View):
 
 # ───────────────────────── bridge between worker thread and Discord ─────────────────────────
 
+class LiveCard:
+    """One Discord message that is edited in place, so a phase does not flood the thread.
+
+    Changes that arrive close together are merged into one edit (Discord limits edits per channel).
+    A failed edit is logged and never stops the task: the card is only a view.
+    """
+    MIN_INTERVAL = 1.2
+    MAX_CHARS = 3500
+
+    def __init__(self, runner: "TaskRunner", title: str, color: discord.Color):
+        self.runner, self.title, self.color = runner, title, color
+        self.lines: list[str] = []
+        self.counts: dict[str, int] = {}
+        self.status = ""
+        self.msg = None
+        self._lock = asyncio.Lock()
+        self._scheduled = False
+        self._last = 0.0
+
+    def embed(self) -> discord.Embed:
+        body = [ln + (f"　×{self.counts[ln]}" if self.counts.get(ln, 1) > 1 else "") for ln in list(self.lines)]
+        text = "\n".join(body + ([self.status] if self.status else []))
+        return discord.Embed(title=self.title, description=views.clip(text or "準備中…", 4000), color=self.color)
+
+    def size(self) -> int:
+        return sum(len(ln) + 1 for ln in self.lines)
+
+    def refresh(self) -> None:
+        asyncio.run_coroutine_threadsafe(self._later(), self.runner.loop)
+
+    def flush(self) -> None:
+        """Wait until the card shows everything; used before another message is posted below it."""
+        try:
+            self.runner._run(self._push())
+        except Exception:
+            log.exception("card flush failed")
+
+    async def _later(self) -> None:
+        if self._scheduled:
+            return
+        self._scheduled = True
+        try:
+            await asyncio.sleep(max(0.0, self._last + self.MIN_INTERVAL - time.monotonic()))
+        finally:
+            self._scheduled = False
+        await self._push()
+
+    async def _push(self) -> None:
+        async with self._lock:
+            try:
+                if self.msg is None:
+                    self.msg = await self.runner.thread.send(embed=self.embed())
+                else:
+                    await self.msg.edit(embed=self.embed())
+            except discord.HTTPException:
+                log.exception("card update failed")
+            self._last = time.monotonic()
+
+
 class TaskRunner:
+    PLANNING = ("🧠 Steward 規劃中", discord.Color.blurple())
+    THINKING = "🤔 AI 思考中…（Gemini 忙碌時可能要等 1–2 分鐘）"
+    RUNNING = ("⚙️ 執行中：Operator 動手，Auditor 檢查", discord.Color.gold())
+
     def __init__(self, thread: discord.Thread, loop: asyncio.AbstractEventLoop):
         self.thread = thread
         self.loop = loop
         self.announce = client.get_channel(int(SETTINGS.discord_announce_channel_id or 0))
+        self.card: LiveCard | None = None
+        self.phase = self.PLANNING
+        self.rejects = 0
+        self.action: str | None = None   # the Operator line that is waiting for its result
 
     def _run(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout=30)
@@ -94,15 +157,23 @@ class TaskRunner:
         ch = channel or self.thread
         if ch is None:
             return
+        if ch is self.thread:
+            self.close_card()
         for i in range(0, len(text), 1900):
             self._run(ch.send(text[i:i + 1900]))
 
-    def ask(self, question: str, options: list[str], styles=None) -> str | None:
+    def post_embed(self, embed: discord.Embed):
+        self.close_card()
+        self._run(self.thread.send(embed=embed))
+
+    def ask(self, question: str, options: list[str], styles=None, embed: discord.Embed | None = None) -> str | None:
         fut: cf.Future = cf.Future()
         options = options or ["是", "否"]
+        self.close_card()
 
         async def send():  # discord.ui.View must be created on the event loop thread
-            await self.thread.send(f"❓ **Agent 問：** {question}", view=ChoiceView(options, fut, styles))
+            extra = {"embed": embed} if embed else {}
+            await self.thread.send(f"❓ **{views.clip(question, 1800)}**", view=ChoiceView(options, fut, styles), **extra)
         self._run(send())
         try:
             return fut.result(timeout=CONFIRM_TIMEOUT + 5)
@@ -113,35 +184,90 @@ class TaskRunner:
         ans = self.ask(question, options)
         return ans if ans is not None else "（管理員 10 分鐘內沒有回覆）"
 
+    # ── live card ──
+    def close_card(self, title: str | None = None):
+        """Finish the current card; the next step opens a new one below whatever is posted now."""
+        if self.card:
+            self.card.status = ""
+            if title:
+                self.card.title = title
+            self.card.flush()
+        self.card, self.action = None, None
+
+    def _card(self, room: int = 0) -> LiveCard:
+        if self.card and self.card.size() + room > LiveCard.MAX_CHARS:
+            self.close_card()
+        if self.card is None:
+            self.card = LiveCard(self, *self.phase)
+        return self.card
+
+    def add(self, line: str, count: bool = False):
+        card = self._card(len(line))
+        if count and line in card.lines:
+            card.counts[line] = card.counts.get(line, 1) + 1
+        else:
+            card.lines.append(line)
+        card.status = ""
+        card.refresh()
+
+    def status(self, text: str):
+        card = self._card(len(text))
+        card.status = text
+        card.refresh()
+
+    def mark(self, mark: str, note: str):
+        """Put the result on the action line instead of posting another message."""
+        if self.action is None:
+            return
+        done = f"{mark} {self.action}" + (f"\n　└ {note}" if note else "")
+        card = self._card()
+        for i in range(len(card.lines) - 1, -1, -1):
+            if self.action in card.lines[i]:
+                card.lines[i] = done
+                break
+        card.refresh()
+
     # condensed progress for the admin thread; player-facing messages for #活動公告
     def on_event(self, kind: str, p: dict):
         mc = app.mc
         if kind == "tool_call":
-            if p["name"] == "load_skill":
-                self.post(f"📖 [{p['agent']}] 載入 Skill：`{p['args'].get('name')}`")
-            elif p["name"] not in {"propose_plan", "finish", "ask_admin"}:
-                self.post(f"🔧 [{p['agent']}] `{p['name']}` {_short(p['args'], 120)}")
-        elif kind == "tool_result" and not p.get("ok"):
-            self.post(f"⚠ [{p['agent']}] `{p['name']}` 失敗：{_short(p['result'], 200)}")
+            if p["agent"] == "Operator":
+                self.action = views.write_line(p["name"], p["args"], mc.display_name, mc.fish_name)
+                self.add(f"⏳ {self.action}")
+            else:
+                line = views.step_line(p["name"], p["args"])
+                if line:
+                    self.add(line, count=True)
+        elif kind == "tool_result":
+            if p["agent"] == "Operator":
+                self.mark("☑️" if p.get("ok") else "❌", "已送出" if p.get("ok") else views.error_text(p["result"]))
+            elif not p.get("ok"):
+                label = views.TOOL_LABELS.get(p["name"], p["name"])
+                self.add(f"⚠️ {label}失敗：{views.error_text(p['result'])}", count=True)
+            if p["agent"] == "Steward":
+                self.status(self.THINKING)   # the next LLM call starts now
         elif kind == "policy_reject":
-            self.post(f"🛡 Policy 退回計畫：{_short(p, 400)}")
+            self.rejects += 1
+            self.add(views.reject_lines(p["violations"], self.rejects))
+            self.status(self.THINKING)
         elif kind == "operator_decision":
-            self.post(f"🔧 [Operator] {p['what']} → **{p['choice']}**：{p['reason']}")
+            self.add(views.decision_text(p["choice"], p["reason"]))
         elif kind == "audit":
-            mark = {True: "✅", False: "❌", None: "➖"}[p["passed"]]
-            self.post(f"{mark} [Auditor] {p['what']}")
+            if p["what"] == "anomaly_check":
+                self.add(views.anomaly_text(p["evidence"]))
+            else:
+                self.mark(*views.audit_mark(p["what"], p["passed"]))
         elif kind == "waiting":
-            secs = p.get("seconds") or 0
-            when = f"{p['at']}，約 {secs // 60} 分 {secs % 60} 秒後" if p.get("at") else f"約 {secs} 秒"
-            self.post(f"⏳ 等待{p['action']}（{when}）")
+            # <t:..:R> is a countdown that Discord updates by itself
+            self.status(f"⏳ 等待{p['action']}（<t:{int(time.time() + (p.get('seconds') or 0))}:R>）")
         elif kind == "contest_scheduled":
             lines = [f"• **{hhmm(c['at'])}** 開始：{_contest_label(c['args'])}，{c['args'].get('minutes')} 分鐘"
                      for c in p["contests"]]
             self.post("📣 **釣魚比賽預告**\n" + "\n".join(lines) + "\n前三名有獎勵，記得準時上線！",
                       channel=self.announce)
-            self.post("📅 已排程：\n" + "\n".join(lines) + "\n（可用 `/schedule` 查看或取消）")
+            self.add("📅 **已排定比賽**\n" + "\n".join(lines) + "\n　用 `/schedule` 可以查看或取消")
         elif kind == "cancelled":
-            self.post("🚫 排程已取消，遊戲內已公告。")
+            self.add("🚫 排程已取消，遊戲內已公告")
             self.post("📣 原本排定的釣魚比賽已取消，造成不便請見諒。", channel=self.announce)
         elif kind == "rewards_given":
             given = [e for e in p["ledger"] if e["status"] == "given"]
@@ -150,23 +276,37 @@ class TaskRunner:
                          for e in given]
                 self.post("🎁 **獎勵已發放**\n" + "\n".join(lines), channel=self.announce)
         elif kind == "note":
-            self.post(f"ℹ {p['text']}")
+            self.add(f"ℹ️ {p['text']}")
         elif kind == "action_done" and p["action"] == "start_contest":
-            c = p.get("result") or {}
             self.post(f"🎣 **釣魚比賽開始！** 類型：{_contest_label(p['args'])}，時間 {p['args'].get('minutes')} 分鐘。"
                       f"遊戲上方有倒數條，加油！", channel=self.announce)
         elif kind == "contest_result":
+            self.add("🏁 比賽結束，已公布名次")
             self.post(_ranking_text(p["contest"]), channel=self.announce)
         elif kind == "execution_end":
-            ledger = "\n".join(f"第{e['rank']}名 {e['player']} {mc.display_name(e['kind'], e['value'], int(e['amount'] or 1))}"
-                               f" → `{e['status']}` {e['detail'] or ''}" for e in p["ledger"]) or "（無）"
-            self.post(f"**執行結束：{p['status']}**" + (f"（{p['aborted']}）" if p.get("aborted") else "")
-                      + f"\n📒 帳本：\n{ledger}\n\n📝 **Auditor 報告**\n{p['report']}")
+            self.close_card("⚙️ 執行紀錄")
+            color = {"done": discord.Color.green(), "partial": discord.Color.gold()}.get(p["status"], discord.Color.red())
+            text = f"停止原因：{views.friendly(p['aborted'], mc.display_name)}" if p.get("aborted") else None
+            embed = discord.Embed(title=views.end_title(p["status"]), description=text, color=color)
+            embed.add_field(name="🎁 獎勵發放", value=views.clip(views.ledger_lines(p["ledger"], mc.display_name), 1024),
+                            inline=False)
+            embed.add_field(name="📝 Auditor 檢查報告", inline=False,
+                            value=views.clip(views.friendly(p["report"], mc.display_name), 1024))
+            self.post_embed(embed)
+
+
+def _plan_embed(plan: Plan) -> discord.Embed:
+    embed = discord.Embed(title="📋 計畫", color=discord.Color.blurple(),
+                          description=views.clip(views.friendly(plan.summary, app.mc.display_name), 1000))
+    for heading, text in views.plan_sections(plan, app.mc.display_name, app.mc.fish_name):
+        embed.add_field(name=heading, value=views.clip(text or "無", 1024), inline=False)
+    embed.set_footer(text="按下核准前，不會改變遊戲裡的任何東西")
+    return embed
 
 
 def _contest_label(args: dict) -> str:
     t = args.get("type")
-    fish = args.get("fish")
+    fish = app.mc.fish_name(args["fish"]) if args.get("fish") else None
     return {"count": "比誰釣得多", "length": f"{fish} 比長度", "rare": "稀有度積分",
             "first": f"最快釣到 {fish}"}.get(t, t)
 
@@ -187,19 +327,21 @@ def run_task(goal: str, runner: TaskRunner) -> None:
         runner.post("⛔ 目前有其他任務在執行，請等它結束再下指令。")
         return
     try:
+        runner.status(runner.THINKING)   # show at once that the task was received
         result = app.steward(runner.on_event, runner.ask_admin).run(goal)
-        runner.post(f"**Steward：{result.status}**（{result.steps} 步，LLM {result.llm_calls} 次）\n{result.message}")
         if result.status != "plan_proposed" or result.plan is None:
+            ok = result.status == "done"
+            runner.close_card("🧠 Steward 查詢紀錄")
+            runner.post_embed(discord.Embed(
+                title="💬 回答" if ok else "⛔ 無法完成",
+                description=views.clip(result.message, 4000) if ok else views.blocked_text(result.message),
+                color=discord.Color.green() if ok else discord.Color.red()))
             return
         plan = result.plan
-        acts = "\n".join(f"{i}. `{a.action}` {_short(a.args, 120)}" + (f"（{a.delay_minutes} 分鐘後）" if a.delay_minutes else "")
-                         for i, a in enumerate(plan.actions, 1))
-        rewards = "\n".join(f"第 {r.rank} 名：{app.mc.display_name(r.kind, r.value, r.amount)}"
-                            f"（{'隨機' if r.source == 'random' else '管理員指定'}）" for r in plan.rewards) or "（無）"
-        runner.post(f"📋 **計畫**：{plan.summary}\n**理由**：{plan.reasoning}\n**動作**：\n{acts}\n**獎勵**：\n{rewards}"
-                    + (f"\n**風險**：{'；'.join(plan.risks)}" if plan.risks else ""))
-        ans = runner.ask("要核准這個計畫嗎？（一次核准涵蓋全部動作與獎勵）", ["核准", "取消"],
-                         {"核准": discord.ButtonStyle.success, "取消": discord.ButtonStyle.danger})
+        runner.close_card("🧠 Steward 規劃完成")
+        ans = runner.ask("要核准這個計畫嗎？", ["核准", "取消"],
+                         {"核准": discord.ButtonStyle.success, "取消": discord.ButtonStyle.danger},
+                         embed=_plan_embed(plan))
         if ans != "核准":
             app.store.finish_task(app.current_task["id"], "rejected", {"answer": ans})
             runner.post("已取消，沒有執行任何動作。" if ans else "10 分鐘內沒有核准，計畫已作廢。")
@@ -216,6 +358,7 @@ def run_task(goal: str, runner: TaskRunner) -> None:
 
 
 def run_plan(task_id: int, goal: str, plan: Plan, runner: "TaskRunner", resume: dict | None = None) -> None:
+    runner.phase = TaskRunner.RUNNING
     try:
         orch = app.orchestrator(runner.on_event, runner.ask_admin)
         if resume:
@@ -252,9 +395,7 @@ async def pending_cmd(inter: discord.Interaction):
         await inter.response.send_message("只有營運管理員可以查看。", ephemeral=True)
         return
     rows = app.store.ledger_of(status="deferred") + app.store.ledger_of(status="held")
-    text = "\n".join(f"第{e['rank']}名 {e['player']} "
-                     f"{app.mc.display_name(e['kind'], e['value'], int(e['amount'] or 1))} → `{e['status']}` {e['detail'] or ''}"
-                     for e in rows) or "沒有待補發或暫扣的獎勵。"
+    text = views.ledger_lines(rows, app.mc.display_name) if rows else "沒有待補發或暫扣的獎勵。"
     await inter.response.send_message(text[:1900], ephemeral=True)
 
 

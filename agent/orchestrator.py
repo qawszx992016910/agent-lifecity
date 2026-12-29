@@ -36,8 +36,9 @@ def hhmm(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts).strftime("%H:%M")
 
 
-def contest_label(args: dict) -> str:
+def contest_label(args: dict, fish_name: Callable[[str], str] = lambda f: f) -> str:
     t, fish = args.get("type"), args.get("fish")
+    fish = fish_name(fish) if fish else fish
     return {"count": "比誰釣得多", "length": f"{fish} 比長度", "rare": "稀有度積分",
             "first": f"最快釣到 {fish}"}.get(t, str(t))
 
@@ -183,7 +184,7 @@ class Orchestrator:
         if not upcoming or max(a.delay_minutes for a in plan.actions if a.action == "start_contest") < 2:
             return  # everything starts right away: the start announcement is enough
         self.on_event("contest_scheduled", {"contests": upcoming})
-        parts = "、".join(f"{hhmm(c['at'])} {contest_label(c['args'])}" for c in upcoming)
+        parts = "、".join(f"{hhmm(c['at'])} {contest_label(c['args'], self.au.mc.fish_name)}" for c in upcoming)
         self.op.call(task_id, "broadcast", self.op.tools.broadcast,
                      message=f"⏰ 比賽時間：{parts}，前三名有獎勵，記得準時參加！")
 
@@ -205,7 +206,7 @@ class Orchestrator:
                 if left <= m * 60:
                     pending.remove(m)
                     self.op.call(task_id, "broadcast", self.op.tools.broadcast,
-                                 message=f"釣魚比賽（{contest_label(contest_args)}）將在 {m} 分鐘後開始！")
+                                 message=f"釣魚比賽（{contest_label(contest_args, self.au.mc.fish_name)}）將在 {m} 分鐘後開始！")
             self.sleep(min(WAIT_SLICE, left))
 
     def _cancel_cleanup(self, task_id: int) -> None:
